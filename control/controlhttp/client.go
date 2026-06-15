@@ -339,17 +339,40 @@ func (a *Dialer) dialHostOpt(ctx context.Context, optAddr netip.Addr, optACEHost
 	}
 }
 
+// errUpgradeRejected wraps an application-layer rejection of the native
+// /ts2021 POST upgrade (a non-101 response, or the server switching to an
+// unexpected protocol). It signals that the TCP+TLS path is healthy but a
+// middlebox or server refused the custom upgrade, so a WebSocket transport is
+// worth trying. Transport-level failures (DNS/TCP/TLS) are NOT wrapped, since a
+// WebSocket over the same path would fail identically.
+var errUpgradeRejected = errors.New("control: native upgrade rejected")
+
 // dialURL attempts to connect to the given URL.
 //
 // If optAddr is valid, then no DNS is used and the connection will be made to the
 // provided address.
 func (a *Dialer) dialURL(ctx context.Context, u *url.URL, optAddr netip.Addr, optACEHost string) (*ClientConn, error) {
+	// Forced WebSocket transport (TS_CONTROL_WEBSOCKET=1): skip the native
+	// upgrade entirely. Only meaningful over https/wss; plaintext ws gains
+	// nothing against a middlebox hostile to the upgrade.
+	if forceControlWebsocket() && u.Scheme == "https" {
+		return a.dialWebsocket(ctx, u, optAddr, optACEHost)
+	}
 	init, cont, err := controlbase.ClientDeferred(a.MachineKey, a.ControlKey, a.ProtocolVersion)
 	if err != nil {
 		return nil, err
 	}
 	netConn, err := a.tryURLUpgrade(ctx, u, optAddr, optACEHost, init)
 	if err != nil {
+		// Automatic fallback: if the native upgrade was rejected at the
+		// application layer (not a transport failure), try a standard
+		// WebSocket. Skip for ACE (itself a tunnel) and for plaintext.
+		if u.Scheme == "https" && optACEHost == "" && errors.Is(err, errUpgradeRejected) {
+			if a.Logf != nil {
+				a.Logf("controlhttp: native upgrade rejected (%v); falling back to websocket transport", err)
+			}
+			return a.dialWebsocket(ctx, u, optAddr, optACEHost)
+		}
 		return nil, err
 	}
 	cbConn, err := cont(ctx, netConn)
@@ -550,7 +573,7 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 	}
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		return nil, fmt.Errorf("unexpected HTTP response: %s", resp.Status)
+		return nil, fmt.Errorf("%w: unexpected HTTP response: %s", errUpgradeRejected, resp.Status)
 	}
 
 	// From here on, the underlying net.Conn is ours to use, but there
@@ -565,7 +588,7 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 
 	if next := resp.Header.Get("Upgrade"); next != controlhttpcommon.UpgradeHeaderValue {
 		resp.Body.Close()
-		return nil, fmt.Errorf("server switched to unexpected protocol %q", next)
+		return nil, fmt.Errorf("%w: server switched to unexpected protocol %q", errUpgradeRejected, next)
 	}
 
 	rwc, ok := resp.Body.(io.ReadWriteCloser)
